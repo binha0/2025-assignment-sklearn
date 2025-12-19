@@ -82,6 +82,13 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y=y, reset=True)
+        y = np.asarray(y).ravel()
+
+        self.X = X
+        self.classes, y_encoded = np.unique(y, return_inverse=True)
+        self.y = y_encoded
+        self.n_features_in = X.shape[1]
         return self
 
     def predict(self, X):
@@ -98,7 +105,31 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
             Predicted class labels for each test data sample.
         """
         y_pred = np.zeros(X.shape[0])
-        return y_pred
+        check_is_fitted(self, attributes=["X", "y", "classes"])
+        X = validate_data(self, X, reset=False)
+
+        dist = pairwise_distances(X, self.X, metric='euclidean')
+
+        k = int(self.n_neighbors)
+        if k <= 0:
+            raise ValueError("n_neighbors must be a positive integer")
+        if k > self.X.shape[0]:
+            raise ValueError(
+                "Expected n_neighbors <= n_samples_fit, "
+                f"but n_neighbors = {k}, n_samples_fit = {self.X.shape[0]}."
+            )
+
+        neigh_idx = np.argsort(dist, axis=1)[:, :k]  # (n_test, k)
+        neigh_labels = self.y[neigh_idx]  # encoded labels
+
+        n_classes = self.classes.shape[0]
+        counts = np.apply_along_axis(
+            lambda row: np.bincount(row, minlength=n_classes),
+            axis=1,
+            arr=neigh_labels,
+        )
+        pred_encoded = counts.argmax(axis=1)
+        return self.classes[pred_encoded]
 
     def score(self, X, y):
         """Calculate the score of the prediction.
@@ -115,7 +146,12 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        check_is_fitted(self, attributes=["X_", "y_", "classes_"])
+        X, y = validate_data(self, X, y=y, reset=False)
+        y = np.asarray(y).ravel()
+
+        y_pred = self.predict(X)
+        return float(np.mean(y_pred == y))
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +191,25 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == "index":
+            # Works for DataFrame and Series
+            time_values = getattr(X, "index", None)
+            if time_values is None:
+                raise ValueError("X has no index to use as datetime.")
+            time_values = pd.Index(time_values)
+        else:
+            # Needs to be a DataFrame-like with that column
+            try:
+                time_values = X[self.time_col]
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError("Cannot access time column.") from exc
+
+        if not pd.api.types.is_datetime64_any_dtype(time_values):
+            raise ValueError("time_col must be datetime.")
+
+        periods = pd.Series(time_values).dt.to_period("M")
+        months = np.array(sorted(periods.unique()))
+        return max(0, len(months) - 1)
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -180,7 +234,16 @@ class MonthlySplit(BaseCrossValidator):
 
         n_samples = X.shape[0]
         n_splits = self.get_n_splits(X, y, groups)
+
+        time_values = X[self.time_col]
+        periods = pd.Series(time_values).dt.to_period("M")
+        months = np.array(sorted(periods.unique()))
         for i in range(n_splits):
+            train_month = months[i]
+            test_month = months[i + 1]
+
+            idx_train = np.where(periods.values == train_month)[0].astype(int)
+            idx_test = np.where(periods.values == test_month)[0].astype(int)
             idx_train = range(n_samples)
             idx_test = range(n_samples)
             yield (
